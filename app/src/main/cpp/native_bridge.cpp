@@ -371,6 +371,14 @@ Java_io_github_jqssun_airplay_bridge_NativeBridge_nativeServerAudioStart(
 }
 
 extern "C"
+JNIEXPORT jboolean JNICALL
+Java_io_github_jqssun_airplay_bridge_NativeBridge_nativeServerAudioStandby(
+        JNIEnv *env, jobject thiz, jlong handle) {
+    server_ctx_t *ctx = (server_ctx_t *)(intptr_t)handle;
+    return ctx && audio_engine_standby(ctx->cb_ctx.audio_engine) ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C"
 JNIEXPORT void JNICALL
 Java_io_github_jqssun_airplay_bridge_NativeBridge_nativeServerAudioStop(
         JNIEnv *env, jobject thiz, jlong handle) {

@@ -16,6 +16,7 @@
 #include "audio_decoder.h"
 #include "audio_output.h"
 #include "log_sink.h"
+#include "rtp_sequence.h"
 #include "timeline_buffer.h"
 
 /*
@@ -28,7 +29,11 @@ struct __attribute__((packed)) AudioDebugData {
     LatencyReporter::Debug decode;
     AudioOutput::Debug output;
     int32_t decodeErrors;  // cumulative packets Decoder::decode() reported as failed
+    uint32_t mirrorPackets, mirrorMissing, mirrorSeqResets;
+    int32_t encodedMs = -1, decodedMs = -1, callbackMs = -1;
 };
+static_assert(offsetof(AudioDebugData, mirrorPackets) == 38);
+static_assert(offsetof(AudioDebugData, encodedMs) == 50 && sizeof(AudioDebugData) == 62);
 
 struct AudioConfig {
     const int staticCushionMs;   // 0 = adaptive tuner
@@ -55,35 +60,65 @@ struct AudioEngine {
         mQueued[ctIndex(CT_AAC_ELD)].store(CodecFormat{480}, std::memory_order_relaxed);
     }
 
-    ~AudioEngine() {
-        delete mPending.load(std::memory_order_relaxed);
-    }
-
     bool configure(const AudioConfig &cfg) {
         std::lock_guard<std::mutex> lk(mRebuildLock);
-        if (!mApplied) {
-            initInternals(cfg);
-            return true;
-        }
-        // engine may be in use: decode() applies the queued config
-        delete mPending.exchange(new AudioConfig(cfg), std::memory_order_release);
+        mDecoder = {}; // joins a possible asynchronous MediaCodec drain
+        if (mOutput) mOutput->stop();
+        initInternals(cfg);
+        mOutputActive = mRunning && mOutput->start();
         return true;
+    }
+
+    // UxPlay calls this before starting the new RTP audio producer. The previous
+    // type-96 TEARDOWN joins its RTP thread. Also join its asynchronous codec drain.
+    void beginStream(int ct, int spf, bool mirror) {
+        const int64_t enteredNs = monoNs();
+        std::lock_guard<std::mutex> lk(mRebuildLock);
+        onFormat(ct, spf);
+        if (mirror) {
+            mDecoder = {};
+            if (mOutput && mOutputActive) mOutput->standby();
+            if (mTimeline) mTimeline->flushAndReprime();
+            mRunning = mOutputActive = false;
+        } else if (mMirror) {
+            if (mOutput) mOutput->stop();
+            mRunning = mOutputActive = false;
+        }
+        if (mirror) mOnset->begin(enteredNs);
+        else mOnset->disable();
+        mSequence = {};
+        mMirror = mirror;
+        mPreparedMirror = mirror;
+        mFirstPacket = mirror;
+        mReportedMarkers = false;
     }
 
     bool start() {
         std::lock_guard<std::mutex> lk(mRebuildLock);
         mRunning = true;
         if (mOutput && !mOutputActive) {
-            mTimeline->flushAndReprime();
+            if (!mPreparedMirror) mTimeline->flushAndReprime();
             mOutputActive = mOutput->start();
+            if (mOutputActive) mPreparedMirror = false;
         }
         return mOutputActive;
+    }
+
+    bool standby() {
+        std::lock_guard<std::mutex> lk(mRebuildLock);
+        if (!mMirror || !mOutput) return false;
+        mRunning = mOutputActive = false;
+        const bool retained = mOutput->standby();
+        // A newer SETUP may already have supplied fresh PCM before this queued
+        // standby arrived. That SETUP performed the discontinuity reset itself.
+        if (!mPreparedMirror) mTimeline->flushAndReprime();
+        return retained;
     }
 
     void pause() {
         std::lock_guard<std::mutex> lk(mRebuildLock);
         mRunning = false;
-        if (mOutput && mOutputActive) {
+        if (mOutput) {
             mOutput->stop();
             mOutputActive = false;
         }
@@ -109,7 +144,7 @@ struct AudioEngine {
     }
 
     bool copyDebug(void *dst, size_t dstLen) {
-        if (dstLen < sizeof(AudioDebugData)) return false;
+        if (dstLen < offsetof(AudioDebugData, mirrorPackets)) return false;
         {
             // never block: return stale data if lock in use
             std::unique_lock<std::mutex> lk(mRebuildLock, std::try_to_lock);
@@ -118,27 +153,41 @@ struct AudioEngine {
                 mDebug.decode = mDecLatency.debugInfo();
                 mDebug.output = mOutput->debugInfo();
                 mDebug.decodeErrors = mDecodeErrors.load(std::memory_order_relaxed);
+                mDebug.mirrorPackets = mSequence.packets;
+                mDebug.mirrorMissing = mSequence.missing;
+                mDebug.mirrorSeqResets = mSequence.resets;
             }
         }
-        memcpy(dst, &mDebug, sizeof(mDebug));
+        const auto onset = mOnset->snapshot();
+        mDebug.encodedMs = onset.encodedMs;
+        mDebug.decodedMs = onset.decodedMs;
+        mDebug.callbackMs = onset.outputMs;
+        memcpy(dst, &mDebug, std::min(dstLen, sizeof(mDebug)));
         return true;
     }
 
     // touches decoder: must not run concurrently with stop()
-    void decode(const uint8_t *data, size_t len, int ct, int64_t ptsNs) {
-        if (!mTimeline) return;
-        if (mPending.load(std::memory_order_relaxed)) {
-            if (AudioConfig *raw = mPending.exchange(nullptr, std::memory_order_acquire)) {
-                std::unique_ptr<AudioConfig> c(raw);
-                mDecoder = {};
-                std::lock_guard<std::mutex> lk(mRebuildLock);
-                if (mOutputActive) mOutput->stop();
-                mOutput.reset();
-                initInternals(*c);
-                mOutputActive = mRunning ? mOutput->start() : false;
+    void flushSequence() {
+        std::lock_guard<std::mutex> lk(mRebuildLock);
+        if (mMirror) mSequence.flush();
+    }
+
+    void decode(const uint8_t *data, size_t len, int ct, int64_t ptsNs, uint16_t sequence, uint16_t confirmedEmpty) {
+        mOnset->encoded();
+        std::lock_guard<std::mutex> lk(mRebuildLock);
+        if (mMirror) {
+            mSequence.delivered(sequence, confirmedEmpty);
+            if (confirmedEmpty && !mFirstPacket && !mReportedMarkers) {
+                __android_log_print(ANDROID_LOG_INFO, LOG_SINK_TAG,
+                                    "Mirror audio resumed after confirmed no-data slots: %u", (unsigned)confirmedEmpty);
+                mReportedMarkers = true;
             }
         }
-
+        if (mFirstPacket) {
+            __android_log_print(ANDROID_LOG_INFO, LOG_SINK_TAG, "Mirror audio first packet");
+            mFirstPacket = false;
+        }
+        if (!mTimeline) return;
         const int ci = ctIndex(ct);
         const CodecFormat wantConfig = ci >= 0 ? mQueued[ci].load(std::memory_order_acquire) : CodecFormat{};
         // transient codec-service failure does not mute entire session
@@ -171,7 +220,7 @@ private:
     void initInternals(const AudioConfig &cfg) {
         mDecLatency.setEnableLogging(cfg.benchmarkLog);
         mTimeline = std::make_shared<TimelineBuffer>(mSampleRate, mChannels,
-                                                     cfg.staticCushionMs, cfg.percentilePct);
+                                                     cfg.staticCushionMs, cfg.percentilePct, mOnset);
         mOutput = AudioOutput::create(mSampleRate, mChannels, cfg.oboeBufferFrames,
                                       cfg.lowLatency, mTimeline, mLog);
         mOutput->setClientGain(mClientGain);  // carry current level across rebuild
@@ -183,11 +232,15 @@ private:
     std::unique_ptr<AudioConfig> mApplied;
     std::shared_ptr<LogSink> mLog;
 
-    // thread safety: decode thread reads mTimeline/mOutput unguarded (nothing else writes them outside teardown) and writes them under mRebuildLock
-    // all other threads read them under mRebuildLock; mDecoder is decode-thread-only
-    // teardown stop() requires caller to guarantee no in-flight or future decode() calls
-
+    // Serializes format boundaries, packet submission, profile and output changes.
+    // The MediaCodec drain writes PCM independently; destroying its decoder joins it.
     std::mutex mRebuildLock;
+    const std::shared_ptr<MirrorOnset> mOnset = std::make_shared<MirrorOnset>();
+    RtpSequence mSequence;
+    bool mMirror = false;
+    bool mPreparedMirror = false;              // keep new-stream PCM until first start
+    bool mReportedMarkers = false;
+    bool mFirstPacket = false;
     std::shared_ptr<TimelineBuffer> mTimeline; // guarded by mRebuildLock
     std::shared_ptr<AudioOutput> mOutput;      // guarded by mRebuildLock
     bool mRunning = false;                     // requested output state, guarded by mRebuildLock
@@ -210,8 +263,6 @@ private:
     static constexpr int NUM_CT = 3;
     std::atomic<CodecFormat> mQueued[NUM_CT] = {};
 
-    // pending config change, applied on next decode()
-    std::atomic<AudioConfig *> mPending{nullptr};
 
     AudioDebugData mDebug{};
     std::atomic<int32_t> mDecodeErrors{0};
@@ -252,6 +303,14 @@ bool audio_engine_start(AudioEngine *engine) {
     return engine && engine->start();
 }
 
+void audio_engine_begin_stream(AudioEngine *engine, int ct, int spf, bool mirror) {
+    if (engine) engine->beginStream(ct, spf, mirror);
+}
+
+bool audio_engine_standby(AudioEngine *engine) {
+    return engine && engine->standby();
+}
+
 void audio_engine_pause(AudioEngine *engine) {
     if (engine) engine->pause();
 }
@@ -268,9 +327,14 @@ void audio_engine_destroy(AudioEngine *engine) {
 }
 
 // decode straight from RAOP audio callback, no JNI crossing
-void audio_engine_decode(AudioEngine *engine, const uint8_t *data, int len, int ct, int64_t pts_ns) {
+void audio_engine_flush_sequence(AudioEngine *engine) {
+    if (engine) engine->flushSequence();
+}
+
+void audio_engine_decode(AudioEngine *engine, const uint8_t *data, int len, int ct, int64_t pts_ns,
+                         uint16_t sequence, uint16_t confirmed_empty) {
     if (engine && data && len > 0) {
-        engine->decode(data, (size_t)len, ct, pts_ns);
+        engine->decode(data, (size_t)len, ct, pts_ns, sequence, confirmed_empty);
     }
 }
 

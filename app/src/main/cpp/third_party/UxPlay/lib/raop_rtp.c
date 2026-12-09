@@ -387,8 +387,6 @@ raop_rtp_thread_udp(void *arg)
     bool got_remote_control_saddr = false;
     uint64_t video_arrival_offset = 0;
 
-    /* initial audio stream has no data */    
-    unsigned char no_data_marker[] = {0x00, 0x68, 0x34, 0x00 };
 
     assert(raop_rtp);
     bool logger_debug = (logger_get_level(raop_rtp->logger) >= LOGGER_DEBUG);
@@ -446,6 +444,8 @@ raop_rtp_thread_udp(void *arg)
             break;
         }
 
+        bool drain_audio = false;
+        bool marker_only = true;
         if (FD_ISSET(raop_rtp->csock, &rfds)) {
             if (got_remote_control_saddr== false) {
                 saddrlen = sizeof(saddr);
@@ -471,6 +471,7 @@ raop_rtp_thread_udp(void *arg)
                     logger_log(raop_rtp->logger, LOGGER_DEBUG, "raop_rtp resent audio packet: seqnum=%u", seqnum);
                     int result = raop_buffer_enqueue(raop_rtp->buffer, resent_packet, resent_packetlen, 1);
                     assert(result >= 0);
+                    drain_audio = result == RAOP_QUEUED_NO_DATA;
                 } else if (logger_debug) {
                     /* type_c = 0x56 packets  with length 8 have been reported */
                     char *str = utils_data_to_string(packet, packetlen, 16);
@@ -588,54 +589,52 @@ raop_rtp_thread_udp(void *arg)
                  raop_rtp->initial_sync = true;
             }	    
 
-            if (packetlen == 12 ||(packetlen == 16 && memcmp(packet + 12, no_data_marker, 4) == 0)) {
-                /* this is a "no data" packet */
-	        /* the first such packet could be used to provide the initial rtptime and seqnum formerly given in the RECORD request */
-                continue;
-            }
 	    
             if (raop_rtp->ct == 2 && packetlen == 44)  continue;   /* ignore the ALAC packets with format information only. */
 
             int result = raop_buffer_enqueue(raop_rtp->buffer, packet, packetlen, 1);
             assert(result >= 0);
 
-            if (!raop_rtp->initial_sync) {
-                /* wait until the first sync before dequeing ALAC */
-                continue;
-            } else {
-            // Render continuous buffer entries
-                void *payload = NULL;
-                unsigned int payload_size = 0;
-                unsigned short seqnum = 0;
-                uint32_t rtp_timestamp = 0;
+            if (result != RAOP_IGNORED_NO_DATA) {
+                drain_audio = true;
+                marker_only = result == RAOP_QUEUED_NO_DATA;
+            }
+        }
+        if (drain_audio && raop_rtp->initial_sync) {
+            /* Drain only known slots on a marker arrival. A real packet keeps the
+             * previous no-resend behaviour when its control port is absent. */
+            void *payload = NULL;
+            unsigned int payload_size = 0;
+            unsigned short seqnum = 0, confirmed_empty = 0;
+            uint32_t rtp_timestamp = 0;
 
-                while ((payload = raop_buffer_dequeue(raop_rtp->buffer, &payload_size, &rtp_timestamp, &seqnum, no_resend))) {
-                    audio_decode_struct audio_data; 
-                    audio_data.rtp_time = rtp_timestamp;
-                    audio_data.seqnum = seqnum;
-                    audio_data.data_len = payload_size;
-                    audio_data.data = payload;
-                    audio_data.ct = raop_rtp->ct;
-                    audio_data.ntp_time_remote = rtp_time_to_client_ntp(raop_rtp, rtp_timestamp);
-                    audio_data.ntp_time_local  = raop_ntp_convert_remote_time(raop_rtp->ntp, audio_data.ntp_time_remote);
+            while ((payload = raop_buffer_dequeue(raop_rtp->buffer, &payload_size, &rtp_timestamp, &seqnum, &confirmed_empty, no_resend && !marker_only))) {
+                audio_decode_struct audio_data;
+                audio_data.rtp_time = rtp_timestamp;
+                audio_data.seqnum = seqnum;
+                audio_data.confirmed_empty = confirmed_empty;
+                audio_data.data_len = payload_size;
+                audio_data.data = payload;
+                audio_data.ct = raop_rtp->ct;
+                audio_data.ntp_time_remote = rtp_time_to_client_ntp(raop_rtp, rtp_timestamp);
+                audio_data.ntp_time_local  = raop_ntp_convert_remote_time(raop_rtp->ntp, audio_data.ntp_time_remote);
 
-                    if (logger_debug_data) {
-                        uint64_t ntp_now = raop_ntp_get_local_time();
-                        int64_t latency = (audio_data.ntp_time_local ? ((int64_t) ntp_now) - ((int64_t) audio_data.ntp_time_local) : 0); 
-                        logger_log(raop_rtp->logger, LOGGER_DEBUG,
-                                   "raop_rtp audio: now = %8.6f, ntp = %8.6f, latency = %9.6f, ts = %8.6f, rtp_time=%u seqnum = %5u %s %d",
-                                   (double) ntp_now / SEC, (double) audio_data.ntp_time_local / SEC, (double) latency / SEC,
-                                   (double) audio_data.ntp_time_remote /SEC, rtp_timestamp, seqnum, type, payload_size);
-                    }
-
-                    raop_rtp->callbacks.audio_process(raop_rtp->callbacks.cls, raop_rtp->ntp, &audio_data);
-                    free(payload);
+                if (logger_debug_data) {
+                    uint64_t ntp_now = raop_ntp_get_local_time();
+                    int64_t latency = (audio_data.ntp_time_local ? ((int64_t) ntp_now) - ((int64_t) audio_data.ntp_time_local) : 0);
+                    logger_log(raop_rtp->logger, LOGGER_DEBUG,
+                               "raop_rtp audio: now = %8.6f, ntp = %8.6f, latency = %9.6f, ts = %8.6f, rtp_time=%u seqnum = %5u %s %d",
+                               (double) ntp_now / SEC, (double) audio_data.ntp_time_local / SEC, (double) latency / SEC,
+                               (double) audio_data.ntp_time_remote /SEC, rtp_timestamp, seqnum, type, payload_size);
                 }
 
-                /* Handle possible resend requests */
-                if (!no_resend) {
-                    raop_buffer_handle_resends(raop_rtp->buffer, raop_rtp_resend_callback, raop_rtp);
-                }
+                raop_rtp->callbacks.audio_process(raop_rtp->callbacks.cls, raop_rtp->ntp, &audio_data);
+                free(payload);
+            }
+
+            /* Handle possible resend requests */
+            if (!no_resend) {
+                raop_buffer_handle_resends(raop_rtp->buffer, raop_rtp_resend_callback, raop_rtp);
             }
         }
     }
@@ -653,7 +652,7 @@ raop_rtp_thread_udp(void *arg)
 // Start rtp service, using two udp ports
 void
 raop_rtp_start_audio(raop_rtp_t *raop_rtp,  unsigned short *control_rport, unsigned short *control_lport,
-                     unsigned short *data_lport, unsigned char *ct, unsigned int *sr)
+                     unsigned short *data_lport, unsigned char *ct, unsigned int *sr, bool using_screen)
 {
     logger_log(raop_rtp->logger, LOGGER_INFO, "raop_rtp starting audio");
     int use_ipv6 = 0;
@@ -667,6 +666,7 @@ raop_rtp_start_audio(raop_rtp_t *raop_rtp,  unsigned short *control_rport, unsig
     }
 
     raop_rtp->ct = *ct;
+    raop_buffer_track_empty_slots(raop_rtp->buffer, using_screen && *ct == 8);
     raop_rtp->rtp_clock_rate = SECOND_IN_NSECS / *sr;
 
     /* Initialize ports and sockets */

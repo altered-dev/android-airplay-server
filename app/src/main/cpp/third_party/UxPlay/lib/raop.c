@@ -42,6 +42,8 @@ static void plist_mem_free(void *ptr) {
 }
 #endif
 
+#include <plist/plist.h>
+
 struct raop_s {
     /* Callbacks for audio and video */
     raop_callbacks_t callbacks;
@@ -88,6 +90,7 @@ struct raop_s {
     /* activate support for HLS live streaming */
     bool hls_support;
     bool hls_pending;
+    void *video_play_conn;
   
     /* used in digest authentication */
     char *nonce;
@@ -96,6 +99,8 @@ struct raop_s {
 
   /* used for setting HLS video language choices */
     char *lang;
+    int removed_video_slot; /* one-based; valid between a matching remove and insert */
+    plist_t next_video_item;
 };
 
 struct raop_conn_s {
@@ -119,8 +124,29 @@ struct raop_conn_s {
     char *client_session_id;
     bool authenticated;
     bool have_active_remote;
+    bool paperplane_verified;
+    uint16_t pp_name[80];
+    size_t pp_name_len;
+    unsigned pp_name_rank;
+    char pp_client_key[48];
+    const char *pp_platform;
+    char pp_dacp_id[33];
+    char pp_active_remote[33];
 };
 typedef struct raop_conn_s raop_conn_t;
+
+#include "sender_name.h"
+#include "dacp_peer.h"
+
+/* Private lifecycle notifications on the existing integer JNI connection callback.
+ * Keep the pinned callbacks table ABI and its standard reset reasons unchanged. */
+static void paperplane_verified(raop_conn_t *conn, bool connected) {
+    if (conn->paperplane_verified == connected) return;
+    conn->paperplane_verified = connected;
+    if (conn->raop->callbacks.conn_reset)
+        conn->raop->callbacks.conn_reset(conn->raop->callbacks.cls, connected ? 0x5050 : 0x5051);
+    if (connected) pp_sender_verified(conn);
+}
 
 #include "raop_handlers.h"
 #include "http_handlers.h"
@@ -272,7 +298,7 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
             if (httpd_count_connection_type(raop->httpd, CONNECTION_TYPE_RAOP)) {
                 char ipaddr[40] = { '\0' };
                 utils_ipaddress_to_string(conn->remotelen, conn->remote, conn->zone_id, ipaddr, (int) (sizeof(ipaddr)));
-                if (httpd_nohold(raop->httpd)) {
+                if (httpd_nohold(raop->httpd) && !ble) {
                     logger_log(raop->logger, LOGGER_INFO, "*****\"nohold\" feature: switch to new connection request from %s", ipaddr);		  
                     httpd_remove_known_connections(raop->httpd);
                     if (raop->callbacks.video_reset) {
@@ -328,6 +354,9 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
         }	  
     }
 
+    if (cseq && !ble && conn->connection_type == CONNECTION_TYPE_RAOP)
+        pp_offer_name(conn, http_request_get_header(request, "X-Apple-Client-Name"), 2);
+
     /* this response code and message  will be modified by the handler if necessary */
     *response = http_response_create();
     http_response_init(*response, protocol, 200, "OK");
@@ -347,6 +376,9 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
             }
         }
     }
+
+    pp_offer_dacp(conn, http_request_get_header(request, "DACP-ID"),
+                  http_request_get_header(request, "Active-Remote"));
 
     logger_log(raop->logger, LOGGER_DEBUG, "\n%s %s %s", method, url, protocol);
     if (!strcmp(url,"/playback-info")) {
@@ -548,6 +580,14 @@ conn_destroy(void *ptr) {
     raop_conn_t *conn = ptr;
     raop_t *raop = conn->raop;
     logger_log(raop->logger, LOGGER_DEBUG, "Destroying connection");
+    paperplane_verified(conn, false);
+
+    if (raop->video_play_conn == ptr) {
+        raop->video_play_conn = NULL;
+        if (raop->callbacks.video_reset) {
+            raop->callbacks.video_reset(raop->callbacks.cls, RESET_TYPE_HLS_CONN_CLOSED);
+        }
+    }
 
     if (raop->callbacks.conn_destroy) {
         raop->callbacks.conn_destroy(raop->callbacks.cls);
@@ -638,6 +678,7 @@ raop_init(raop_callbacks_t *callbacks) {
 
     raop->hls_support = false;
     raop->hls_pending = false;
+    raop->video_play_conn = NULL;
     
     raop->nonce = NULL;
 
@@ -854,12 +895,18 @@ void raop_remove_known_connections(raop_t * raop) {
 }
 
 void raop_remove_hls_connections(raop_t * raop) {
+    raop->video_play_conn = NULL;
     httpd_remove_connections_by_type(raop->httpd, CONNECTION_TYPE_HLS);
     httpd_remove_connections_by_type(raop->httpd, CONNECTION_TYPE_PTTH);
     httpd_remove_connections_by_type(raop->httpd, CONNECTION_TYPE_AIRPLAY);
 }
 
 void raop_destroy_airplay_video(raop_t *raop, int id) {
+    if (id < 0 || id == raop->current_video) {
+        if (raop->next_video_item) plist_free(raop->next_video_item);
+        raop->next_video_item = NULL;
+    }
+    if (id < 0 || raop->removed_video_slot == id + 1) raop->removed_video_slot = 0;
     assert (id < MAX_AIRPLAY_VIDEO);
     for (int i = 0; i < MAX_AIRPLAY_VIDEO; i++) {
         if (id >= 0 && id != i) {
@@ -880,6 +927,7 @@ void raop_handle_eos(raop_t *raop) {
     assert (id >= 0);
     raop_destroy_airplay_video(raop, id);
     raop->current_video = -1;
+    raop->video_play_conn = NULL;
     /* reset video without deleting raop->airplay_video */
     raop->callbacks.video_reset(raop->callbacks.cls, RESET_TYPE_HLS_EOS);
 }

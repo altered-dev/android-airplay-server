@@ -6,10 +6,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <string>
 
 #include "audio_time.h"
+#include "mirror_onset.h"
 
 /*
  * lock-free SPSC ring of int16 samples (interleaved frames); positions are
@@ -129,6 +131,12 @@ public:
     // jitter calculations; producer-thread only (same as observe())
     void reanchor() { mHaveBase = false; }
 
+    void resetSeries() {
+        reanchor();
+        std::fill(std::begin(mHist), std::end(mHist), 0);
+        mTuned.store(mFloor, std::memory_order_relaxed);
+    }
+
     // latest tuned cushion in samples; any thread
     size_t target() const { return mTuned.load(std::memory_order_relaxed); }
 
@@ -206,8 +214,9 @@ private:
 class TimelineBuffer {
 public:
     // cushion policy lives in mTracker; timeline reads mTracker.target() live
-    TimelineBuffer(int sampleRate, int channels, int staticCushionMs, int percentilePct)
-        : mSampleRate(sampleRate),
+    TimelineBuffer(int sampleRate, int channels, int staticCushionMs, int percentilePct,
+                   std::shared_ptr<MirrorOnset> onset = nullptr)
+        : mOnset(std::move(onset)), mSampleRate(sampleRate),
           mChannels(channels),
           mTracker(sampleRate, channels, staticCushionMs, percentilePct),
           // ring can't be reallocated mid-stream: size for worst-case backlog, i.e. cap
@@ -217,13 +226,22 @@ public:
 
     void noteOutputBufferFrames(int frames) { mTracker.noteOutputBufferFrames(frames); }
 
+    void observeOutput(const int16_t *pcm, size_t samples, int64_t callbackNs) const {
+        if (mOnset) mOnset->output(pcm, samples, callbackNs);
+    }
+
     // producer: push samples
     void write(const int16_t *pcm, size_t samples, int64_t ptsNs) {
         if (samples == 0) return;
+        if (mOnset) mOnset->decoded(pcm, samples);
         // pts 0 = sender clock not NTP synced yet
         if (ptsNs == 0) {
             mRing.write(pcm, samples);
             return;
+        }
+        if (mNewSeries.exchange(false, std::memory_order_acquire)) {
+            mExpectedPtsNs = ptsNs;
+            mTracker.resetSeries();
         }
         const int64_t durNs = samples * NS_PER_SEC / mChannels / mSampleRate;
 
@@ -259,7 +277,7 @@ public:
     }
 
     // consumer: pop frames*channels samples into out, silence-padded on underrun
-    void read(int16_t *out, int32_t frames) {
+    int64_t read(int16_t *out, int32_t frames) {
         const size_t need = (size_t)frames * mChannels;
         const size_t tuned = mTracker.target();
         const int64_t now = monoNs();
@@ -299,7 +317,7 @@ public:
             // never true, so we'd otherwise underrun on every empty read between sounds
             if (buffered == 0 || (buffered < tuned && !starved)) {
                 memset(out, 0, need * sizeof(int16_t));
-                return;
+                return now;
             }
             mPriming = false;
             mPrimeSilenceFrames = 0;
@@ -313,6 +331,7 @@ public:
             mUnderran.store(true, std::memory_order_relaxed);  // producer re-anchors
             mMetrics.countUnderrun();
         }
+        return now;
     }
 
     // call after discontinuity or clock shift/resync; producer-side, must not run
@@ -328,6 +347,10 @@ public:
     void flushAndReprime() {
         mRing.skip(mRing.available());
         mPriming = true;
+        mPrimeSilenceFrames = 0;
+        mAboveCapSinceNs = 0;
+        mLastTrimBlockNs = monoNs();
+        mNewSeries.store(true, std::memory_order_release);
     }
 
     // debug snapshot: backlog + tuned cushion (ms) + counters; reads only atomics, any thread
@@ -370,6 +393,7 @@ private:
     static constexpr int TRIM_SUSTAIN_MS = 2000;         // backlog must exceed cap this long before trim
     static constexpr int64_t TRIM_SUSTAIN_NS = (int64_t)TRIM_SUSTAIN_MS * 1'000'000LL;
 
+    const std::shared_ptr<MirrorOnset> mOnset;
     const int mSampleRate;
     const int mChannels;
     DelayTracker mTracker;               // owns cushion policy; read live each read()
@@ -379,6 +403,7 @@ private:
     uint32_t mPrimeSilenceFrames = 0;    // consumer-only: silence frames output while priming with partial data
     int64_t mLastTrimBlockNs = 0;        // consumer-only: last trim/underrun time (trim throttle)
     int64_t mAboveCapSinceNs = 0;        // consumer-only: when backlog first exceeded cap (0 = under)
+    std::atomic<bool> mNewSeries{false}; // first timestamped write owns the new PTS origin
     std::atomic<bool> mUnderran{false};  // consumer->producer: underrun happened
 
     int64_t mExpectedPtsNs = 0;          // presentation time expected at write head

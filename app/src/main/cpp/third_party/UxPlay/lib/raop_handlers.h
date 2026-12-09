@@ -358,8 +358,11 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
         uint64_t client_proof_len = 0;
         plist_get_data_val(req_pk_node, &client_pk, &client_pk_len); 
         plist_get_data_val(req_proof_node, &client_proof, &client_proof_len);
-        if (client_proof_len != sizeof(proof)) {
+        if (client_proof_len > sizeof(proof)) {
             logger_log(raop->logger, LOGGER_ERR, "Client Authentication Failure (client_proof_len %d invalid)", (int) client_proof_len);
+            free (client_proof);
+            free (client_pk);
+            plist_free(req_root_node);
             goto authentication_failed;
         }
         if (logger_debug) {
@@ -367,7 +370,7 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
             logger_log(raop->logger, LOGGER_DEBUG, "client SRP6a proof <M> :\n%s", str);	    
             free (str);
         }
-        memcpy(proof, client_proof, sizeof(proof));
+        memcpy(proof, client_proof, client_proof_len);
         free (client_proof);
         int ret = srp_validate_proof(conn->session, raop->pairing, (const unsigned char *) client_pk,
                                      (int) client_pk_len, proof, (int) client_proof_len, (int) sizeof(proof));
@@ -422,6 +425,12 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
             logger_log(raop->logger, LOGGER_DEBUG, "pair-pin-setup success\n");
         }
         pairing_session_set_setup_status(conn->session);
+        char *user = NULL, *confirmed_key = NULL;
+        get_pairing_session_client_data(conn->session, &user, &confirmed_key);
+        if (confirmed_key) snprintf(conn->pp_client_key, sizeof(conn->pp_client_key), "%s", confirmed_key);
+        free(confirmed_key);
+        pp_fresh_pairing(conn);
+        paperplane_verified(conn, true);
         plist_t res_root_node = plist_new_dict();
         plist_t res_epk_node = plist_new_data((const char *) epk, 32);
         plist_t res_authtag_node = plist_new_data((const char *) authtag, 16);
@@ -472,12 +481,8 @@ raop_handler_pairverify(raop_conn_t *conn,
     raop_t *raop = conn->raop;
     bool register_check = false;  
     if (pairing_session_check_handshake_status(conn->session)) {
-        if (raop->use_pin) {
-            pairing_session_set_setup_status(conn->session);
-            register_check = true;
-        } else {
-            return;
-        }
+        pairing_session_set_setup_status(conn->session);
+        register_check = raop->use_pin;
     }
     unsigned char public_key[X25519_KEY_SIZE];
     unsigned char signature[PAIRING_SIG_SIZE];
@@ -498,6 +503,8 @@ raop_handler_pairverify(raop_conn_t *conn,
         /* We can fall through these errors, the result will just be garbage... */
         if (pairing_session_handshake(conn->session, data + 4, data + 4 + X25519_KEY_SIZE)) {
             logger_log(raop->logger, LOGGER_ERR, "Error initializing pair-verify handshake");
+        } else {
+            pk_to_base64(data + 4 + X25519_KEY_SIZE, ED25519_KEY_SIZE, conn->pp_client_key, sizeof(conn->pp_client_key));
         }
         if (pairing_session_get_public_key(conn->session, public_key)) {
             logger_log(raop->logger, LOGGER_ERR, "Error getting ECDH public key");
@@ -539,6 +546,11 @@ raop_handler_pairverify(raop_conn_t *conn,
             http_response_set_disconnect(response, 1);
             return;
         }
+        if (!pp_resume_allowed(conn)) {
+            http_response_set_disconnect(response, 1);
+            return;
+        }
+        paperplane_verified(conn, true);
         logger_log(raop->logger, LOGGER_DEBUG, "pair-verify: signature is verified");	    
         http_response_add_header(response, "Content-Type", "application/octet-stream");
         break;
@@ -765,6 +777,13 @@ raop_handler_setup(raop_conn_t *conn,
                 raop->callbacks.register_client(raop->callbacks.cls, client_device_id, client_pk, name); 
                 free (client_pk);
             }
+        }
+        if (admit_client) {
+            conn->pp_platform = pp_model_family(model);
+            pp_device_identity(conn);
+            pp_offer_name(conn, name, 3);
+            pp_offer_name(conn, pp_model_family(model), 1);
+            pp_audio_client_bundle(conn, req_root_node);
         }
         plist_mem_free(deviceID);
         deviceID = NULL;
@@ -993,12 +1012,12 @@ raop_handler_setup(raop_conn_t *conn,
                 plist_get_uint_val(req_stream_ct_node, &uint_val);
                 ct = (unsigned char) uint_val;
 
+                bool usingScreen = false;
                 if (raop->callbacks.audio_get_format) {
                     /* get additional audio format parameters  */
                     uint64_t audioFormat = 0;
                     unsigned short spf = 0;
                     bool isMedia = false;
-                    bool usingScreen = false;
                     uint8_t bool_val = 0;
 
                     plist_t req_stream_spf_node = plist_dict_get_item(req_stream_node, "spf");
@@ -1028,7 +1047,7 @@ raop_handler_setup(raop_conn_t *conn,
                 }
 
                 if (conn->raop_rtp) {
-                    raop_rtp_start_audio(conn->raop_rtp, &remote_cport, &cport, &dport, &ct, &sr);
+                    raop_rtp_start_audio(conn->raop_rtp, &remote_cport, &cport, &dport, &ct, &sr, usingScreen);
                     logger_log(raop->logger, LOGGER_DEBUG, "RAOP initialized success");
                 } else {
                     logger_log(raop->logger, LOGGER_ERR, "RAOP not initialized at SETUP, playing will fail!");
@@ -1138,24 +1157,26 @@ raop_handler_set_parameter(raop_conn_t *conn,
     if (!strcmp(content_type, "text/parameters")) {
         char *datastr = NULL;
         datastr = calloc(1, datalen + 1);
-        if (data && datastr && conn->raop_rtp) {
+        if (data && datastr) {
             memcpy(datastr, data, datalen);
             if ((datalen >= 8) && !strncmp(datastr, "volume: ", 8)) {
                 float vol = 0.0f;
                 sscanf(datastr+8, "%f", &vol);
-                if (raop_rtp_is_running(conn->raop_rtp)) {
+                if (conn->raop_rtp && raop_rtp_is_running(conn->raop_rtp)) {
                     raop_rtp_set_volume(conn->raop_rtp, vol);
                 } else if (raop->callbacks.audio_set_volume) {
                     /* set volume in playbin (hls) */
                     raop->callbacks.audio_set_volume(raop->callbacks.cls, vol);
                 }
             } else if ((datalen >= 10) && !strncmp(datastr, "progress: ", 10)) {
-                uint32_t start = 0, curr = 0, end = 0;
-                sscanf(datastr+10, "%"PRIu32"/%"PRIu32"/%"PRIu32, &start, &curr, &end);
-                raop_rtp_set_progress(conn->raop_rtp, start, curr, end);
+                if (conn->raop_rtp) {
+                    uint32_t start = 0, curr = 0, end = 0;
+                    sscanf(datastr+10, "%"PRIu32"/%"PRIu32"/%"PRIu32, &start, &curr, &end);
+                    raop_rtp_set_progress(conn->raop_rtp, start, curr, end);
+                } else {
+                    logger_log(raop->logger, LOGGER_WARNING, "RAOP not initialized at SET_PARAMETER");
+                }
             }
-        } else if (!conn->raop_rtp) {
-            logger_log(raop->logger, LOGGER_WARNING, "RAOP not initialized at SET_PARAMETER");
         }
         free(datastr);
     } else if (!strcmp(content_type, "image/jpeg") || !strcmp(content_type, "image/png")) {
@@ -1240,6 +1261,9 @@ raop_handler_flush(raop_conn_t *conn,
         }
     }
     if (conn->raop_rtp) {
+        if (conn->paperplane_verified && raop->callbacks.conn_reset) {
+            raop->callbacks.conn_reset(raop->callbacks.cls, 0x5052);
+        }
         raop_rtp_flush(conn->raop_rtp, next_seq);
     } else {
         logger_log(raop->logger, LOGGER_WARNING, "RAOP not initialized at FLUSH");

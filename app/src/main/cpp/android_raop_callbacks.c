@@ -106,7 +106,7 @@ static void _audio_process(void *cls, raop_ntp_t *ntp, audio_decode_struct *data
     android_callback_ctx_t *ctx = (android_callback_ctx_t *)cls;
     if (!ctx->audio_engine || !data->data || data->data_len <= 0) return;
     audio_engine_decode(ctx->audio_engine, data->data, data->data_len,
-                        (int)data->ct, (int64_t)data->ntp_time_local);
+                        (int)data->ct, (int64_t)data->ntp_time_local, data->seqnum, data->confirmed_empty);
 }
 
 static void _video_process(void *cls, raop_ntp_t *ntp, video_decode_struct *data) {
@@ -166,6 +166,8 @@ static void _audio_set_volume(void *cls, float volume) {
 static void _audio_get_format(void *cls, unsigned char *ct, unsigned short *spf,
                                bool *usingScreen, bool *isMedia, uint64_t *audioFormat) {
     android_callback_ctx_t *ctx = (android_callback_ctx_t *)cls;
+    if (*usingScreen) LOGI("Mirror audio SETUP entered");
+    audio_engine_begin_stream(ctx->audio_engine, *ct, *spf, *usingScreen);
     JNIEnv *env = _get_env(ctx);
     if (!env) return;
     (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_audio_format,
@@ -218,7 +220,11 @@ static void _video_reset(void *cls, reset_type_t t) {
         raop_remove_hls_connections(ctx->raop);
     }
 }
-static void _audio_flush(void *cls) { LOGI("audio_flush"); }
+static void _audio_flush(void *cls) {
+    android_callback_ctx_t *ctx = cls;
+    audio_engine_flush_sequence(ctx->audio_engine);
+    LOGI("audio_flush");
+}
 
 static void _audio_stop_coverart_rendering(void *cls) {
     android_callback_ctx_t *ctx = (android_callback_ctx_t *)cls;

@@ -36,6 +36,9 @@ void audio_engine_on_format(AudioEngine *engine, int ct, int spf);
 /* begin or resume playout; false if stream fails to open; idempotent */
 bool audio_engine_start(AudioEngine *engine);
 
+void audio_engine_begin_stream(AudioEngine *engine, int ct, int spf, bool mirror);
+bool audio_engine_standby(AudioEngine *engine);
+
 /* pause playout, releases audio output devices while paused; idempotent */
 void audio_engine_pause(AudioEngine *engine);
 
@@ -46,7 +49,9 @@ bool audio_engine_get_debug(AudioEngine *engine, void *dst, size_t dstLen);
 void audio_engine_destroy(AudioEngine *engine);
 
 /* decode + play one encoded airplay packet; not concurrent with audio_engine_destroy */
-void audio_engine_decode(AudioEngine *engine, const uint8_t *data, int len, int ct, int64_t pts_ns);
+void audio_engine_decode(AudioEngine *engine, const uint8_t *data, int len, int ct, int64_t pts_ns,
+                         uint16_t sequence, uint16_t confirmed_empty);
+void audio_engine_flush_sequence(AudioEngine *engine);
 
 #ifdef __cplusplus
 }

@@ -39,6 +39,7 @@ typedef struct {
     uint64_t ntp_time_remote;
     uint32_t rtp_time;
     unsigned short seqnum;
+    unsigned short confirmed_empty; /* sequence slots retired as explicit no-data before this AU */
 } audio_decode_struct;
 
 #endif //AIRPLAYSERVER_STREAM_H

@@ -300,23 +300,26 @@ public:
         if (len == 0 || len > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE) return false;
         const int64_t t0 = monoNs();
 
-        // not refcounted
-        mPkt->data = const_cast<uint8_t *>(data);
-        mPkt->size = (int)len;
-        if (avcodec_send_packet(mCtx, mPkt) < 0) return false;
+        // RAOP owns exactly len bytes. FFmpeg requires a zero-padded input
+        // buffer, and may hold a reference after send_packet returns.
+        if (av_new_packet(mPkt, (int)len) < 0) return false;
+        memcpy(mPkt->data, data, len);
+        const int sent = avcodec_send_packet(mCtx, mPkt);
+        av_packet_unref(mPkt);
+        if (sent < 0) return false;
 
         int64_t pts = ptsNs;
         int ret;
         while ((ret = avcodec_receive_frame(mCtx, mFrame)) == 0) {
             const int n = mFrame->nb_samples;
             if (n <= 0) continue;
-            if (!toPcm(n)) {
+            if (mFrame->sample_rate <= 0 || !toPcm(n)) {
                 mLog.error("ffmpeg %s: unsupported output (fmt=%d ch=%d)", mCtx->codec->name,
                            mFrame->format, mFrame->ch_layout.nb_channels);
                 return false;
             }
             mTimeline.write(mPcm.data(), (size_t)n * mChannels, pts);
-            pts += (int64_t)n * NS_PER_SEC / mCtx->sample_rate;
+            if (ptsNs != 0) pts += (int64_t)n * NS_PER_SEC / mFrame->sample_rate;
         }
 
         mLat.record(monoNs() - t0);
@@ -454,6 +457,11 @@ static inline std::unique_ptr<Decoder> makeDecoder(int ct, int spf, int sampleRa
     if (auto sw = FfmpegDecoder::make(*c, timeline, lat, log)) {
         log.info("%s decoder started (ffmpeg%s)", c->mime, forceSw ? ", forced" : "");
         return sw;
+    }
+    if (forceSw && c->ffmpegId == AV_CODEC_ID_AAC) {
+        log.warn("FFmpeg AAC unavailable, trying platform decoder");
+        if (AMediaCodec *codec = startMediaCodec(*c, log, realtimePriority, lowLatency))
+            return std::make_unique<MediaCodecDecoder>(codec, timeline, lat);
     }
     log.error("%s decoder init failed (ct=%d)", c->mime, ct);
     return nullptr;
